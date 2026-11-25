@@ -307,11 +307,27 @@ bool viewModeChanged = false;
 
 // BMI270姿态传感器相关
 bool imuInitialized = false;
+bool imuHardwareSleeping = false;
 double currentPitch = 0.0;
 double currentRoll = 0.0;
 double lastPitch = 0.0;
 double lastRoll = 0.0;
 const double IMU_FILTER_ALPHA = 0.1; // 低通滤波器系数
+
+// 功耗优化：控制 BMI270 硬件真休眠 / 唤醒（仅在 3D 亮屏时保持运行）
+void setImuPowerState(bool active) {
+  if (!imuInitialized) return;
+  if (active && imuHardwareSleeping) {
+    if (M5.Imu.begin()) {
+      imuHardwareSleeping = false;
+      Serial.println("[Power] BMI270 IMU woken up (3D active)");
+    }
+  } else if (!active && !imuHardwareSleeping) {
+    M5.Imu.sleep();
+    imuHardwareSleeping = true;
+    Serial.println("[Power] BMI270 IMU hardware suspended");
+  }
+}
 
 // BMI270相关函数
 void initBMI270() {
@@ -320,6 +336,10 @@ void initBMI270() {
   
   if (imuInitialized) {
     Serial.println("BMI270 IMU initialized successfully");
+    // 开机默认为 2D 模式，立即令 BMI270 进入硬件休眠以降低底噪功耗
+    if (currentViewMode != MODE_3D) {
+      setImuPowerState(false);
+    }
   } else {
     Serial.println("BMI270 IMU initialization failed");
   }
@@ -977,16 +997,19 @@ void setup() {
   setCpuFrequencyMhz(160);
   Serial.printf("CPU Frequency set to %d MHz\n", getCpuFrequencyMhz());
 
-  // 功耗优化：开机彻底关闭 WiFi 射频调制解调器，防止射频空转耗电（仅在按 'w' 传输文件时按需开启）
+  // 功耗优化：开机彻底关闭 WiFi 与蓝牙射频调制解调器，防止射频空转耗电（WiFi 仅在按 'w' 传输文件时按需开启）
   WiFi.mode(WIFI_OFF);
+  btStop();
 
   // 初始化 i18n 国际化模块 (从 NVS 读取语言设置，默认英文)
   I18n::getInstance().begin();
   Serial.printf("Language initialized: %s\n", I18n::getInstance().isChinese() ? "Chinese" : "English");
   
-  // 初始化M5Cardputer（按照M5Mp3的方式，先初始化M5Cardputer）
+  // 初始化M5Cardputer（功耗优化：显式禁用未使用的扬声器功放与麦克风，降低静态漏电）
   Serial.println("Initializing M5Cardputer...");
   auto cfg = M5.config();
+  cfg.internal_spk = false;
+  cfg.internal_mic = false;
   M5Cardputer.begin(cfg, true);  // 启用键盘 - Cardputer ADV正确方式
 
   // 从 NVS 加载用户保存的设置与硬件模块配置
@@ -1212,126 +1235,22 @@ void loop() {
   // 更新BMI270姿态传感器数据
   updateOrientation();
   
-  // 检查键盘状态变化（工业级时间去抖与连发过滤器：彻底解决微动按键触点弹跳连击与误触）
-  bool rawEnter = M5Cardputer.Keyboard.isKeyPressed(0x28);
-  bool rawDel   = M5Cardputer.Keyboard.isKeyPressed(0x2a);
-  bool rawTab   = M5Cardputer.Keyboard.isKeyPressed(0x2b);
-
-  const char check_chars[] = "hvcwsiop[]=-_ t;.,/`abcdefghijklmnopqrstuvwxyz0123456789";
-  const char shift_chars[] = "~!@#$%^&*()_{}:\"<>?|+";
-
-  // 按键去抖与长按状态结构
-  struct KeyDebounceState {
-    bool isDown = false;
-    uint32_t pressTime = 0;
-    uint32_t lastTriggerTime = 0;
-    uint32_t releaseTime = 0;
-  };
-  static KeyDebounceState charStates[128];
-  static KeyDebounceState enterState, delState, tabState;
-
-  uint32_t now = millis();
-  const uint32_t DEBOUNCE_MS = 35;       // 机械触点去抖时间窗：消除 5~30ms 触点回弹产生的假断开和假重按
-  const uint32_t REPEAT_DELAY_MS = 450;  // 初始长按延迟：单击敲击在 450ms 内绝对只触发一次
-  const uint32_t REPEAT_RATE_MS = 110;   // 连击触发周期：持续按住超过 450ms 后平滑连发
-
-  auto processKey = [&](bool isPhysicallyDown, KeyDebounceState& state, bool allowRepeat) -> bool {
-    if (isPhysicallyDown) {
-      if (!state.isDown) {
-        // 新按下：必须距上次释放超过去抖时间窗，防止按键抖动
-        if (now - state.releaseTime >= DEBOUNCE_MS) {
-          state.isDown = true;
-          state.pressTime = now;
-          state.lastTriggerTime = now;
-          return true; // 触发按键事件
-        }
-      } else if (allowRepeat) {
-        // 持续按住连发检测
-        if (now - state.pressTime >= REPEAT_DELAY_MS) {
-          if (now - state.lastTriggerTime >= REPEAT_RATE_MS) {
-            state.lastTriggerTime = now;
-            return true; // 连发触发
-          }
-        }
-      }
-    } else {
-      if (state.isDown) {
-        state.isDown = false;
-        state.releaseTime = now;
-      }
-    }
-    return false;
-  };
-
+  // 功耗优化：息屏期间跳过 70+ 按键轮询与去抖状态机，仅做极简任意键唤醒检测
+  static bool ignoreKeysUntilRelease = false;
   Keyboard_Class::KeysState keys;
   keys.reset();
   bool keyboardChanged = false;
+  bool keyboardPressed = false;
 
-  // Enter 绝不连发，防止按键穿透
-  if (processKey(rawEnter, enterState, false)) {
-    keys.enter = true;
-    keyboardChanged = true;
-  }
-  // Del 允许连发，长按方便快速删除
-  if (processKey(rawDel, delState, true)) {
-    keys.del = true;
-    keyboardChanged = true;
-  }
-  // Tab 不连发
-  if (processKey(rawTab, tabState, false)) {
-    keys.tab = true;
-    keyboardChanged = true;
-  }
-
-  // 扫描字符键
-  for (size_t i = 0; i < sizeof(check_chars) - 1; i++) {
-    char c = check_chars[i];
-    if (c >= 0 && c < 128) {
-      bool isDown = M5Cardputer.Keyboard.isKeyPressed(c);
-      // 方向键、空格键与地图缩放键（-/=）允许长按连按，普通字母敲击单次触发
-      bool allowRepeat = (c == ';' || c == '.' || c == ',' || c == '/' || c == ' ' || c == '-' || c == '=');
-      if (processKey(isDown, charStates[(uint8_t)c], allowRepeat)) {
-        keys.word.push_back(c);
-        keyboardChanged = true;
-      }
-    }
-  }
-
-  // 扫描 Shift 字符
-  for (size_t i = 0; i < sizeof(shift_chars) - 1; i++) {
-    char c = shift_chars[i];
-    if (c >= 0 && c < 128) {
-      // 核心防护：KEY_TAB 的 HID Usage 键码为 0x2b (即 ASCII 43 '+')
-      // 当按下物理 Tab 键时，绝对不能被 isKeyPressed('+') 误捕获为加号
-      if (c == '+' && rawTab) {
-        continue;
-      }
-      bool isDown = M5Cardputer.Keyboard.isKeyPressed(c);
-      // Shift 组合缩放键（+/-）允许长按连发
-      bool allowRepeat = (c == '+' || c == '_');
-      if (processKey(isDown, charStates[(uint8_t)c], allowRepeat)) {
-        keys.word.push_back(c);
-        keyboardChanged = true;
-      }
-    }
-  }
-  
-  // 保持与项目后续逻辑兼容
-  bool keyboardPressed = (keys.word.size() > 0 || keys.enter || keys.del || keys.tab);
-  
-  // 处理键盘输入控制逻辑
-  handleControls(keyboardChanged, keyboardPressed, keys);
-
-
-  // 检查用户活动
-  if (keyboardChanged || keyboardPressed) {
-    lastActivityTime = millis();
-    // 如果屏幕是关闭的，按任意键恢复亮屏
-    if (isScreenOff) {
-      setCpuFrequencyMhz(currentViewMode == MODE_3D ? 240 : 160); // 3D模式满血240MHz，2D模式160MHz省电
+  if (isScreenOff) {
+    if (M5Cardputer.Keyboard.isPressed()) {
+      lastActivityTime = millis();
+      setCpuFrequencyMhz(currentViewMode == MODE_3D ? 240 : 160);
+      setImuPowerState(currentMode == MODE_HIKEPOD && currentViewMode == MODE_3D);
       M5Cardputer.Display.wakeup();         // 唤醒液晶面板控制器 (ST7789 SLPOUT)
       M5Cardputer.Display.setBrightness(screenBrightness);
       isScreenOff = false;
+      ignoreKeysUntilRelease = true;        // 防止唤醒按键穿透误触发地图功能
       Serial.printf("Screen turned on (wakeup + %dMHz)\n", getCpuFrequencyMhz());
       // 唤醒后立即重绘刷新一帧，消除黑屏延迟
       if (currentMode == MODE_HIKEPOD) {
@@ -1341,16 +1260,145 @@ void loop() {
         updateScreen(false);
       }
     }
+  } else if (ignoreKeysUntilRelease) {
+    // 等待唤醒用的那个按键松开后再恢复正常按键响应
+    if (!M5Cardputer.Keyboard.isPressed()) {
+      ignoreKeysUntilRelease = false;
+    }
+  } else {
+    // 检查键盘状态变化（工业级时间去抖与连发过滤器：彻底解决微动按键触点弹跳连击与误触）
+    bool rawEnter = M5Cardputer.Keyboard.isKeyPressed(0x28);
+    bool rawDel   = M5Cardputer.Keyboard.isKeyPressed(0x2a);
+    bool rawTab   = M5Cardputer.Keyboard.isKeyPressed(0x2b);
+
+    const char check_chars[] = "hvcwsiop[]=-_ t;.,/`abcdefghijklmnopqrstuvwxyz0123456789";
+    const char shift_chars[] = "~!@#$%^&*()_{}:\"<>?|+";
+
+    // 按键去抖与长按状态结构
+    struct KeyDebounceState {
+      bool isDown = false;
+      uint32_t pressTime = 0;
+      uint32_t lastTriggerTime = 0;
+      uint32_t releaseTime = 0;
+    };
+    static KeyDebounceState charStates[128];
+    static KeyDebounceState enterState, delState, tabState;
+
+    uint32_t now = millis();
+    const uint32_t DEBOUNCE_MS = 35;       // 机械触点去抖时间窗：消除 5~30ms 触点回弹产生的假断开和假重按
+    const uint32_t REPEAT_DELAY_MS = 450;  // 初始长按延迟：单击敲击在 450ms 内绝对只触发一次
+    const uint32_t REPEAT_RATE_MS = 110;   // 连击触发周期：持续按住超过 450ms 后平滑连发
+
+    auto processKey = [&](bool isPhysicallyDown, KeyDebounceState& state, bool allowRepeat) -> bool {
+      if (isPhysicallyDown) {
+        if (!state.isDown) {
+          // 新按下：必须距上次释放超过去抖时间窗，防止按键抖动
+          if (now - state.releaseTime >= DEBOUNCE_MS) {
+            state.isDown = true;
+            state.pressTime = now;
+            state.lastTriggerTime = now;
+            return true; // 触发按键事件
+          }
+        } else if (allowRepeat) {
+          // 持续按住连发检测
+          if (now - state.pressTime >= REPEAT_DELAY_MS) {
+            if (now - state.lastTriggerTime >= REPEAT_RATE_MS) {
+              state.lastTriggerTime = now;
+              return true; // 连发触发
+            }
+          }
+        }
+      } else {
+        if (state.isDown) {
+          state.isDown = false;
+          state.releaseTime = now;
+        }
+      }
+      return false;
+    };
+
+    // Enter 绝不连发，防止按键穿透
+    if (processKey(rawEnter, enterState, false)) {
+      keys.enter = true;
+      keyboardChanged = true;
+    }
+    // Del 允许连发，长按方便快速删除
+    if (processKey(rawDel, delState, true)) {
+      keys.del = true;
+      keyboardChanged = true;
+    }
+    // Tab 不连发
+    if (processKey(rawTab, tabState, false)) {
+      keys.tab = true;
+      keyboardChanged = true;
+    }
+
+    // 扫描字符键
+    for (size_t i = 0; i < sizeof(check_chars) - 1; i++) {
+      char c = check_chars[i];
+      if (c >= 0 && c < 128) {
+        bool isDown = M5Cardputer.Keyboard.isKeyPressed(c);
+        // 方向键、空格键与地图缩放键（-/=）允许长按连按，普通字母敲击单次触发
+        bool allowRepeat = (c == ';' || c == '.' || c == ',' || c == '/' || c == ' ' || c == '-' || c == '=');
+        if (processKey(isDown, charStates[(uint8_t)c], allowRepeat)) {
+          keys.word.push_back(c);
+          keyboardChanged = true;
+        }
+      }
+    }
+
+    // 扫描 Shift 字符
+    for (size_t i = 0; i < sizeof(shift_chars) - 1; i++) {
+      char c = shift_chars[i];
+      if (c >= 0 && c < 128) {
+        // 核心防护：KEY_TAB 的 HID Usage 键码为 0x2b (即 ASCII 43 '+')
+        // 当按下物理 Tab 键时，绝对不能被 isKeyPressed('+') 误捕获为加号
+        if (c == '+' && rawTab) {
+          continue;
+        }
+        bool isDown = M5Cardputer.Keyboard.isKeyPressed(c);
+        // Shift 组合缩放键（+/-）允许长按连发
+        bool allowRepeat = (c == '+' || c == '_');
+        if (processKey(isDown, charStates[(uint8_t)c], allowRepeat)) {
+          keys.word.push_back(c);
+          keyboardChanged = true;
+        }
+      }
+    }
+
+    keyboardPressed = (keys.word.size() > 0 || keys.enter || keys.del || keys.tab);
+
+    // 有按键活动时立即恢复活跃主频，保证操作响应丝滑
+    if (keyboardChanged || keyboardPressed) {
+      lastActivityTime = millis();
+      uint32_t targetFreq = (currentViewMode == MODE_3D) ? 240 : 160;
+      if (getCpuFrequencyMhz() < targetFreq) {
+        setCpuFrequencyMhz(targetFreq);
+      }
+    }
+
+    // 处理键盘输入控制逻辑
+    handleControls(keyboardChanged, keyboardPressed, keys);
   }
   
   // 检查是否需要息屏
   if (SCREEN_TIMEOUT > 0 && !isScreenOff && millis() - lastActivityTime > SCREEN_TIMEOUT) {
     M5Cardputer.Display.setBrightness(0); // 关闭屏幕背光
     M5Cardputer.Display.sleep();          // 功耗优化：硬件液晶面板休眠 (ST7789 SLPIN)
+    setImuPowerState(false);              // 功耗优化：息屏挂起 BMI270 硬件
     setCpuFrequencyMhz(80);               // 功耗优化：息屏降频至 80MHz 极大降低底噪功耗
     isScreenOff = true;
     screenOffTime = millis(); // 记录屏幕关闭时间
-    Serial.println("Screen turned off (sleep + 80MHz)");
+    Serial.println("Screen turned off (sleep + IMU suspend + 80MHz)");
+  }
+  
+  // 动态控制 GNSS NMEA 语句精简模式（仅 GPS Info 或调试抽屉打开时输出 GSV/GSA，常规徒步只留 GGA+RMC 省电）
+  if (gpsSerial && gnssModule.isModuleInitialized() && !gnssModule.isInStandbyMode()) {
+    bool needFullNmea = (currentMode == MODE_GPS_INFO) ||
+                        (currentMode == MODE_HIKEPOD && renderEngine.getDebugVisible());
+    if (gnssModule.isNmeaMinimalMode() == needFullNmea) {
+      gnssModule.setNmeaMinimalMode(!needFullNmea);
+    }
   }
   
   // 息屏10秒后让GNSS模块进入待机模式
@@ -1381,6 +1429,10 @@ void loop() {
     
     lastBatteryRecordTime = currentTime;
     Serial.printf("Battery level recorded: %d%% (history size: %d)\n", currentBattery, batteryHistory.size());
+    // 低电量保护：电量 <= 15% 时强制将轨迹缓冲区落盘，防止意外断电丢失数据
+    if (currentBattery <= 15 && trackingManager.isTracking()) {
+      trackingManager.flushBuffer();
+    }
   }
   
   // 根据当前模式执行不同功能
@@ -1433,7 +1485,15 @@ void loop() {
       
       // 获取GNSS流式解析的最新位置数据
       if (!inStandbyMode) {
-        currentLocation = gnssModule.getCurrentLocation();
+        Location newLoc = gnssModule.getCurrentLocation();
+        if (newLoc.isValid != currentLocation.isValid ||
+            fabs(newLoc.latitude - currentLocation.latitude) > 1e-6f ||
+            fabs(newLoc.longitude - currentLocation.longitude) > 1e-6f ||
+            fabs(newLoc.course - currentLocation.course) > 1.0f ||
+            fabs(newLoc.speed - currentLocation.speed) > 0.2f) {
+          needRender = true;
+        }
+        currentLocation = newLoc;
         
         // 如果获取到GPS时间，设置系统时间
         if (!systemTimeSetFromGPS) {
@@ -1738,14 +1798,56 @@ void loop() {
       }
     }
     
-    // 控制刷新率（3D模式保底30FPS/33ms消除顿挫，2D模式10FPS/100ms省电，息屏状态彻底熔断）
+    // 控制刷新率：
+    // - 3D 模式：保持 30 FPS (33ms) 流畅体感与阻尼动画
+    // - 2D 模式：事件驱动按需渲染（静止时 0~1 FPS，消除每秒 10 次的无效全屏重绘与 SPI 推屏）
+    // - 息屏状态：彻底熔断
     static unsigned long lastRenderTime = 0;
-    const unsigned long RENDER_INTERVAL = (currentViewMode == MODE_3D) ? 33 : 100;
-    if (!isScreenOff && (needRender || currentTime - lastRenderTime > RENDER_INTERVAL)) {
+    static int lastRenderedMinute = -1;
+    static bool wasToastVisible = false;
+
+    bool toastActive = (millis() - statusToastTime < 2500 && statusToastText.length() > 0);
+    if (toastActive != wasToastVisible) {
+      needRender = true; // Toast 出现或刚到期消失时重绘
+      wasToastVisible = toastActive;
+    }
+
+    if (gnssModule.isTimeValid()) {
+      int curMin = gnssModule.getLocalMinute();
+      if (curMin != lastRenderedMinute) {
+        needRender = true; // 顶部时钟分钟变化时重绘
+        lastRenderedMinute = curMin;
+      }
+    }
+
+    bool debugDrawerAnimating = (renderEngine.getDebugPosition() > -100 && renderEngine.getDebugPosition() < 0);
+    bool shouldRenderFrame = false;
+    if (!isScreenOff) {
+      if (currentViewMode == MODE_3D) {
+        shouldRenderFrame = (needRender || currentTime - lastRenderTime > 33);
+      } else {
+        // 2D 模式按需渲染：仅在有事件/动画、或调试抽屉动画中(33ms)、或调试抽屉常驻刷新(1000ms)时绘制
+        if (needRender) {
+          shouldRenderFrame = true;
+        } else if (debugDrawerAnimating && currentTime - lastRenderTime > 33) {
+          shouldRenderFrame = true;
+        } else if (renderEngine.getDebugVisible() && currentTime - lastRenderTime > 1000) {
+          shouldRenderFrame = true;
+        }
+      }
+    }
+
+    // 功耗优化：2D 模式亮屏静止超过 2 秒且无动画/交互时，平滑降频至 80MHz
+    if (!isScreenOff && currentViewMode == MODE_2D && !needRender && !debugDrawerAnimating &&
+        (currentTime - lastActivityTime > 2000) && getCpuFrequencyMhz() > 80) {
+      setCpuFrequencyMhz(80);
+    }
+
+    if (shouldRenderFrame) {
       if (!openMenu && !gpsNoFixAlertVisible && !kmlFullAlertVisible && !notTrackingAlertVisible && !helpMenuVisible) { // 只有在没有菜单打开且没有提示信息框时才渲染
         // 渲染界面，传递内存池信息以绘制完整路径和已记录的轨迹
         renderMap();
-        if (millis() - statusToastTime < 2500 && statusToastText.length() > 0) {
+        if (toastActive) {
           canvas.setFont(&fonts::efontCN_12);
           int w = canvas.textWidth(statusToastText.c_str());
           int x = (SCREEN_WIDTH - w) / 2;
@@ -2660,6 +2762,10 @@ void initGPSSerial(bool should_I) {
   if (should_I == true && !gpsInitialized) {
     if (gpsBaud <= 0) gpsBaud = 115200;
     gnssModule.begin(gpsRxPin, gpsTxPin, gpsBaud); // Start GPS UART.
+    // 根据当前模式设置 NMEA 精简过滤（常规徒步仅保留 GGA+RMC）
+    bool needFullNmea = (currentMode == MODE_GPS_INFO) ||
+                        (currentMode == MODE_HIKEPOD && renderEngine.getDebugVisible());
+    gnssModule.setNmeaMinimalMode(!needFullNmea);
     gpsInitialized = true;
     // 重新启动搜索模式，使用高刷新率搜星
     isGNSSSearching = true;
@@ -3877,6 +3983,7 @@ void handleControls(bool keyboardChanged, bool keyboardPressed, Keyboard_Class::
             currentViewMode = (currentViewMode == MODE_2D) ? MODE_3D : MODE_2D;
             renderEngine.setViewMode(currentViewMode);
             setCpuFrequencyMhz(currentViewMode == MODE_3D ? 240 : 160); // 3D模式240MHz满血性能，2D模式160MHz省电
+            setImuPowerState(currentViewMode == MODE_3D);               // 2D模式硬件挂起 BMI270，3D模式唤醒
             viewModeChanged = true;
             lastVPress = currentTime;
             Serial.printf("Switched to %s view mode (%d MHz)\n", currentViewMode == MODE_2D ? "2D" : "3D", getCpuFrequencyMhz());

@@ -53,6 +53,9 @@ public:
   
   // 清除轨迹数据
   void clearTrack();
+
+  // 将内存中的轨迹坐标缓冲区立即刷盘到 SD 卡
+  void flushBuffer();
   
 private:
   // 跟踪状态
@@ -65,6 +68,14 @@ private:
   String trackFileName;
   String tempCoordFileName;
   File tempCoordFile;
+
+  // SD 卡批量写入缓冲（减少高频 flush 产生的 50~100mA 写盘峰值功耗）
+  String coordBuffer;
+  int bufferedPointCount;
+  unsigned long lastFlushTime;
+  static const int FLUSH_POINT_THRESHOLD = 20;
+  static const size_t FLUSH_BYTE_THRESHOLD = 512;
+  static const unsigned long FLUSH_INTERVAL_MS = 60000;
   
   // 已记录的轨迹点和标注点
   std::vector<Location> trackPoints;

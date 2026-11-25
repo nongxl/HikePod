@@ -9,6 +9,9 @@ TrackingManager::TrackingManager() :
   trackFileName(""),
   tempCoordFileName(""),
   tempCoordFile(),
+  coordBuffer(""),
+  bufferedPointCount(0),
+  lastFlushTime(0),
   trackPoints(),
   waypoints(),
   totalDistance(0.0),
@@ -51,6 +54,10 @@ bool TrackingManager::startTracking(const String& customPrefix) {
   // 重置状态与统计数据
   trackPoints.clear();
   waypoints.clear();
+  coordBuffer = "";
+  coordBuffer.reserve(600);
+  bufferedPointCount = 0;
+  lastFlushTime = millis();
   lastRecordedPoint.isValid = false;
   lastRecordTime = 0;
   trackPointIndex = 0;
@@ -71,7 +78,8 @@ void TrackingManager::stopTracking() {
     return;
   }
   
-  // 关闭临时坐标流
+  // 将剩余缓冲点落盘并关闭临时坐标流
+  flushBuffer();
   if (tempCoordFile) {
     tempCoordFile.close();
   }
@@ -117,10 +125,18 @@ void TrackingManager::updateTracking(const Location& currentLocation) {
     // 记录到内存点集（用于屏幕实时渲染）
     trackPoints.push_back(currentLocation);
     
-    // 实时追加到临时坐标文件
-    if (tempCoordFile) {
-      tempCoordFile.printf("%.6f,%.6f,%.2f ", currentLocation.longitude, currentLocation.latitude, currentLocation.altitude);
-      tempCoordFile.flush();
+    // 先追加到内存缓冲，达到阈值后批量落盘，大幅减少 SD 卡高频擦写功耗
+    char coordStr[48];
+    snprintf(coordStr, sizeof(coordStr), "%.6f,%.6f,%.2f ",
+             currentLocation.longitude, currentLocation.latitude, currentLocation.altitude);
+    coordBuffer += coordStr;
+    bufferedPointCount++;
+    
+    unsigned long nowMs = millis();
+    if (bufferedPointCount >= FLUSH_POINT_THRESHOLD ||
+        coordBuffer.length() >= FLUSH_BYTE_THRESHOLD ||
+        (nowMs - lastFlushTime >= FLUSH_INTERVAL_MS)) {
+      flushBuffer();
     }
     
     // 更新状态
@@ -165,9 +181,26 @@ const std::vector<Location>& TrackingManager::getTrackPoints() const {
 void TrackingManager::clearTrack() {
   trackPoints.clear();
   waypoints.clear();
+  coordBuffer = "";
+  bufferedPointCount = 0;
   totalDistance = 0.0;
   elevationGain = 0.0;
   elevationLoss = 0.0;
+}
+
+void TrackingManager::flushBuffer() {
+  if (coordBuffer.length() == 0) {
+    return;
+  }
+  if (tempCoordFile) {
+    tempCoordFile.print(coordBuffer);
+    tempCoordFile.flush();
+    Serial.printf("[Tracking] Flushed %d buffered points (%u bytes) to SD\n",
+                  bufferedPointCount, (unsigned int)coordBuffer.length());
+  }
+  coordBuffer = "";
+  bufferedPointCount = 0;
+  lastFlushTime = millis();
 }
 
 bool TrackingManager::shouldRecordPoint(const Location& currentLocation) const {

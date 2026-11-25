@@ -11,6 +11,7 @@ GNSSModule::GNSSModule() :
   baudRate(9600),
   isInitialized(false),
   isInStandby(false),
+  nmeaMinimalMode(false),
   timezoneOffsetHours(8),
   startTime(0) {
 }
@@ -207,49 +208,60 @@ bool GNSSModule::feed(char c) {
   return false;
 }
 
-// 发送命令到GNSS模块并读取响应
+// 非阻塞发送完整命令到GNSS模块（消除原1秒死等阻塞）
 void GNSSModule::sendCommand(const String& command) {
   if (isInitialized) {
-    Serial.printf("Sending command: %s\n", command.c_str());
-    gpsSerial.println(command);
-    gpsSerial.flush();
-    
-    // 读取响应
-    unsigned long startTime = millis();
-    String response = "";
-    while (millis() - startTime < 1000) { // 等待最多1秒
-      if (gpsSerial.available()) {
-        char c = gpsSerial.read();
-        if (c == '\n') {
-          if (response.length() > 0) {
-            Serial.printf("Received response: %s\n", response.c_str());
-            response = "";
-          }
-        } else if (c != '\r') {
-          response += c;
-        }
-      }
-    }
-    
-    // 如果还有未处理的响应
-    if (response.length() > 0) {
-      Serial.printf("Received response: %s\n", response.c_str());
-    }
+    Serial.printf("[GNSS] Sending command: %s\n", command.c_str());
+    gpsSerial.print(command);
+    gpsSerial.print("\r\n");
   }
 }
 
-// 进入待机模式
-void GNSSModule::enterStandbyMode() {
-  // 对于ATGM336H-6N@AT6668模块，使用PCAS10命令进入待机模式
-  sendCommand("$PCAS10,0*1C"); // 热启动命令
-  Serial.println("GNSS module entered standby mode");
+// 自动计算 XOR 校验和并发送 CASIC $PCAS 命令（非阻塞）
+void GNSSModule::sendCasicCommand(const char* body) {
+  if (!isInitialized || !body) return;
+  uint8_t checksum = 0;
+  for (const char* p = body; *p; ++p) {
+    checksum ^= (uint8_t)(*p);
+  }
+  char cmdBuf[96];
+  snprintf(cmdBuf, sizeof(cmdBuf), "$%s*%02X\r\n", body, checksum);
+  gpsSerial.print(cmdBuf);
+  Serial.printf("[GNSS] CASIC cmd: $%s*%02X\n", body, checksum);
 }
 
-// 退出待机模式（热启动）
+// 切换 NMEA 输出语句精简/完整模式（中科微 AT6668 / ATGM336H CASIC $PCAS03）
+// 参数顺序: nGGA,nGLL,nGSA,nGSV,nRMC,nVTG,nZDA,nANT,nDHV,nLPS,res1,res2,nUTC,nGST,res3,res4,res5,nTIM
+void GNSSModule::setNmeaMinimalMode(bool minimal) {
+  nmeaMinimalMode = minimal;
+  if (!isInitialized || isInStandby) return;
+  if (minimal) {
+    // 仅开启 GGA(1) 与 RMC(1)，关闭 GLL/GSA/GSV/VTG/ZDA 等冗余语句，串口中断与数据量降低 70%+
+    sendCasicCommand("PCAS03,1,0,0,0,1,0,0,0,0,0,,,0,0,,,,0");
+  } else {
+    // 调试面板 / GPS Info 模式：恢复 GGA + GSA + GSV + RMC 供卫星天球图使用
+    sendCasicCommand("PCAS03,1,0,1,1,1,0,0,0,0,0,,,0,0,,,,0");
+  }
+}
+
+// 进入真待机模式（低功耗 Standby）
+void GNSSModule::enterStandbyMode() {
+  if (!isInitialized) return;
+  // 修复原 Bug：使用 CASIC $PCAS12 指令让 AT6668/ATGM336H 真正进入低功耗待机（65535 秒，串口发任意数据即可立即唤醒）
+  sendCasicCommand("PCAS12,65535");
+  isInStandby = true;
+  Serial.println("[GNSS] Entered hardware standby mode ($PCAS12)");
+}
+
+// 退出待机模式（串口唤醒 + 热启动）
 void GNSSModule::exitStandbyMode() {
-  // 使用PCAS10命令热启动，退出待机模式
-  sendCommand("$PCAS10,0*1C"); // 热启动命令
-  Serial.println("GNSS module exited standby mode (hot start)");
+  if (!isInitialized) return;
+  // 发送热启动命令同时触发 UART 唤醒
+  sendCasicCommand("PCAS10,0");
+  isInStandby = false;
+  // 恢复当前所需的 NMEA 语句过滤模式
+  setNmeaMinimalMode(nmeaMinimalMode);
+  Serial.println("[GNSS] Exited standby mode (hot start)");
 }
 
 // 检查是否处于待机模式

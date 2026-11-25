@@ -122,6 +122,10 @@ public:
   bool isInStandbyMode();
   void setStandbyMode(bool standby);
 
+  // NMEA 语句精简模式控制（true: 仅输出 GGA+RMC 省电；false: 完整输出含 GSV/GSA 供调试与天球图）
+  void setNmeaMinimalMode(bool minimal);
+  bool isNmeaMinimalMode() const { return nmeaMinimalMode; }
+
 private:
   HardwareSerial gpsSerial;
   TinyGPSPlus gps;
@@ -131,6 +135,7 @@ private:
   long baudRate;
   bool isInitialized;
   bool isInStandby; // 跟踪是否处于待机模式
+  bool nmeaMinimalMode; // 是否处于精简 NMEA 输出模式
   int timezoneOffsetHours; // 时区偏移（小时）
   unsigned long startTime; // 模块启动时间戳
 
@@ -141,6 +146,7 @@ private:
   
   // 内部方法
   void sendCommand(const String& command);
+  void sendCasicCommand(const char* body);
 };
 
 #endif // GNSS_MODULE_H
