@@ -136,6 +136,23 @@ HikePod是一个基于M5Stack Cardputer ADV的户外徒步导航项目，集成�
 
 在此特别感谢原作者 [alcor55](https://github.com/alcor55) 的优秀工作，为 HikePod 的卫星定位信息显示功能奠定了基础。
 
+### 支持与赞助 (Sponsor)
+
+如果本项目对你有帮助，并且你想支持本项目持续维护与积极开发，欢迎请作者吃顿肯德基 🍗！你的支持是开源的最大动力 ❤️
+
+<div align="center">
+  <table>
+    <tr>
+      <td align="center" width="240"><b>微信支付 (WeChat Pay)</b></td>
+      <td align="center" width="240"><b>支付宝 (Alipay)</b></td>
+    </tr>
+    <tr>
+      <td align="center"><img src="wechat.png" width="220" alt="WeChat Pay"/></td>
+      <td align="center"><img src="alipay.jpg" width="220" alt="Alipay"/></td>
+    </tr>
+  </table>
+</div>
+
 ### 许可证
 
 PolyForm Noncommercial License 1.0.0
@@ -239,6 +256,23 @@ HikePod is an outdoor hiking navigation project based on M5Stack Cardputer ADV, 
 ### Acknowledgements
 
 The **GPS Info** detailed mode in this project is ported or derived from the [Cardputer-GPS-Info](https://github.com/alcor55/Cardputer-GPS-Info) project. Special thanks to the original author, [alcor55](https://github.com/alcor55), for his excellent work which provided the foundation for the GPS satellite information display in HikePod.
+
+### Sponsor & Support
+
+If this project has been helpful to you and you would like to support its ongoing development and maintenance, feel free to treat me to some KFC 🍗! Any support is deeply appreciated ❤️
+
+<div align="center">
+  <table>
+    <tr>
+      <td align="center" width="240"><b>WeChat Pay</b></td>
+      <td align="center" width="240"><b>Alipay</b></td>
+    </tr>
+    <tr>
+      <td align="center"><img src="wechat.png" width="220" alt="WeChat Pay"/></td>
+      <td align="center"><img src="alipay.jpg" width="220" alt="Alipay"/></td>
+    </tr>
+  </table>
+</div>
 
 ### License
 
