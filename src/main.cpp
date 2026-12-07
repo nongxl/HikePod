@@ -40,6 +40,17 @@ SPIClass sdSPI;
 // 离屏渲染精灵对象
 M5Canvas canvas(&M5Cardputer.Display);
 
+// 安全推屏辅助函数：M5GFX 0.3.x 的 canvas.pushSprite() 默认强制启用 use_dma=true，
+// 在 Arduino-ESP32 3.3.x (ESP-IDF 5.5.4) 下与 SD SPI 共用 GDMA 通道会导致推屏崩溃重启；
+// 此处显式传递 use_dma=false 绕过 DMA 冲突，保持色深与调色板完全一致
+inline void pushCanvasToDisplay() {
+  void* buf = canvas.getBuffer();
+  if (!buf) return;
+  lgfx::pixelcopy_t p(buf, M5Cardputer.Display.getColorDepth(), canvas.getColorDepth(),
+                      M5Cardputer.Display.hasPalette(), canvas.getPalette(), lgfx::pixelcopy_t::NON_TRANSP);
+  M5Cardputer.Display.pushImage(0, 0, canvas.width(), canvas.height(), &p, false);
+}
+
 // 语言适配字体助手
 inline void setUiFont() {
   if (I18n::getInstance().isChinese()) {
@@ -259,9 +270,9 @@ bool httpServerMenuOpen = false;
 // WebServer server(80); // 已移除
 // String httpStatusMsg = ""; // 已移除
 
-// USB MSC 文件传输模式标志与对象
+// USB MSC 文件传输模式标志与对象（Arduino-ESP32 3.x 下禁止全局静态构造 USBMSC，避免开机注册未初始化的 MSC 接口导致串口枚举异常）
 bool usbMscModeOpen = false;
-USBMSC msc;
+USBMSC* msc = nullptr;
 static uint32_t usbReadCount = 0;
 static uint32_t usbWriteCount = 0;
 static uint64_t mscCardSizeMB = 0;
@@ -307,27 +318,11 @@ bool viewModeChanged = false;
 
 // BMI270姿态传感器相关
 bool imuInitialized = false;
-bool imuHardwareSleeping = false;
 double currentPitch = 0.0;
 double currentRoll = 0.0;
 double lastPitch = 0.0;
 double lastRoll = 0.0;
 const double IMU_FILTER_ALPHA = 0.1; // 低通滤波器系数
-
-// 功耗优化：控制 BMI270 硬件真休眠 / 唤醒（仅在 3D 亮屏时保持运行）
-void setImuPowerState(bool active) {
-  if (!imuInitialized) return;
-  if (active && imuHardwareSleeping) {
-    if (M5.Imu.begin()) {
-      imuHardwareSleeping = false;
-      Serial.println("[Power] BMI270 IMU woken up (3D active)");
-    }
-  } else if (!active && !imuHardwareSleeping) {
-    M5.Imu.sleep();
-    imuHardwareSleeping = true;
-    Serial.println("[Power] BMI270 IMU hardware suspended");
-  }
-}
 
 // BMI270相关函数
 void initBMI270() {
@@ -336,10 +331,6 @@ void initBMI270() {
   
   if (imuInitialized) {
     Serial.println("BMI270 IMU initialized successfully");
-    // 开机默认为 2D 模式，立即令 BMI270 进入硬件休眠以降低底噪功耗
-    if (currentViewMode != MODE_3D) {
-      setImuPowerState(false);
-    }
   } else {
     Serial.println("BMI270 IMU initialization failed");
   }
@@ -553,7 +544,7 @@ void drawFileSelectionMenu() {
   canvas.setCursor(10, SCREEN_HEIGHT - (I18n::getInstance().isChinese() ? 13 : 11));
   canvas.print(I18n::t(T_FILE_SELECT_HINT));
 
-  canvas.pushSprite(0, 0);
+  pushCanvasToDisplay();
 }
 
 // KML 加载动态进度与数据渲染回调
@@ -633,7 +624,7 @@ void onKMLProgressUpdate(int percent, int pointsLoaded, size_t bytesRead, size_t
   canvas.printf("Mem: %dKB", (int)(esp_get_free_heap_size() / 1024));
   
   // 立即推送到屏幕
-  canvas.pushSprite(0, 0);
+  pushCanvasToDisplay();
 }
 
 // 新增函数：加载选中的KML文件
@@ -648,7 +639,7 @@ void loadSelectedKMLFile(const String& fileName) {
     setCpuFrequencyMhz(160);
     renderEngine.setViewMode(MODE_2D);
     renderEngine.render(routePoints, currentLocation, trackingManager.getTrackPoints(), sdInitialized, hasRoute, nullptr, 0, nullptr, 0, showPOIsMode);
-    canvas.pushSprite(0, 0);
+    pushCanvasToDisplay();
   }
   
   // 保存当前加载的文件名
@@ -671,7 +662,7 @@ void loadSelectedKMLFile(const String& fileName) {
     canvas.fillScreen(TFT_BLACK);
     canvas.setTextColor(TFT_RED, TFT_BLACK);
     canvas.drawCenterString("Memory Error!", SCREEN_WIDTH/2, SCREEN_HEIGHT/2);
-    canvas.pushSprite(0, 0);
+    pushCanvasToDisplay();
     delay(2000);
     hasRoute = false;
     return;
@@ -740,7 +731,7 @@ void loadSelectedKMLFile(const String& fileName) {
   
   // 重新渲染界面
   renderMap();
-  canvas.pushSprite(0, 0);
+  pushCanvasToDisplay();
 }
 
 // 从GPS获取时间并设置系统时间
@@ -931,7 +922,7 @@ void enterUsbMscMode() {
   canvas.setTextColor(TFT_DARKGRAY, TFT_WHITE);
   canvas.print(I18n::t(T_USB_EXIT_HINT));
 
-  canvas.pushSprite(0, 0);
+  pushCanvasToDisplay();
 
   // 4. 等待 'u' 键释放，防止重复判定
   while (M5Cardputer.Keyboard.isKeyPressed('u')) {
@@ -939,14 +930,17 @@ void enterUsbMscMode() {
     delay(10);
   }
 
-  // 5. 启动 USB MSC (完全参考 cardputer_Camera 稳定规范)
-  msc.onRead(onUsbMscRead);
-  msc.onWrite(onUsbMscWrite);
-  msc.mediaPresent(true);
+  // 5. 启动 USB MSC (按需构造，避免开机静态注册未初始化的 MSC 接口破坏串口枚举)
+  if (!msc) {
+    msc = new USBMSC();
+  }
+  msc->onRead(onUsbMscRead);
+  msc->onWrite(onUsbMscWrite);
+  msc->mediaPresent(true);
 
   uint64_t csize = SD.cardSize();
   uint32_t sectors = (csize > 0) ? (csize / 512) : 1;
-  msc.begin(sectors, 512);
+  msc->begin(sectors, 512);
   USB.begin();
   Serial.printf("[USB] Mass Storage started: %u sectors\n", sectors);
 
@@ -967,8 +961,10 @@ void enterUsbMscMode() {
   }
 
   // 7. 停止 USB MSC 并重新挂载 SD 卡
-  msc.mediaPresent(false);
-  msc.end();
+  if (msc) {
+    msc->mediaPresent(false);
+    msc->end();
+  }
 
   SD.end();
   delay(200);
@@ -984,7 +980,7 @@ void enterUsbMscMode() {
 
   // 重新渲染主界面
   renderMap();
-  canvas.pushSprite(0, 0);
+  pushCanvasToDisplay();
 }
 
 
@@ -992,14 +988,6 @@ void setup() {
   // 首先初始化串口通信用于调试
   Serial.begin(115200);
   Serial.println("Starting HikePod setup...");
-
-  // 功耗优化：默认主频调至 160MHz（相比 240MHz 功耗下降 ~30%，运算依然充沛）
-  setCpuFrequencyMhz(160);
-  Serial.printf("CPU Frequency set to %d MHz\n", getCpuFrequencyMhz());
-
-  // 功耗优化：开机彻底关闭 WiFi 与蓝牙射频调制解调器，防止射频空转耗电（WiFi 仅在按 'w' 传输文件时按需开启）
-  WiFi.mode(WIFI_OFF);
-  btStop();
 
   // 初始化 i18n 国际化模块 (从 NVS 读取语言设置，默认英文)
   I18n::getInstance().begin();
@@ -1011,6 +999,9 @@ void setup() {
   cfg.internal_spk = false;
   cfg.internal_mic = false;
   M5Cardputer.begin(cfg, true);  // 启用键盘 - Cardputer ADV正确方式
+
+  // 功耗优化：开机彻底关闭 WiFi 射频调制解调器
+  WiFi.mode(WIFI_OFF);
 
   // 从 NVS 加载用户保存的设置与硬件模块配置
   Preferences prefs;
@@ -1114,23 +1105,21 @@ void setup() {
   
   // 永久禁用LoRa模块的SPI通信，因为项目不需要LoRa功能
   // 警告：Cardputer v1.1 的矩阵键盘直接使用 GPIO (包含 5, 6, 8)，必须只在 ADV 版本执行此操作
+  // 关键修正：Cardputer ADV 的内部 I2C 是 SDA=G8, SCL=G9，电池 ADC 是 G10！
+  // CAP-LoRa-1262 官方引脚映射为 NSS=G5, RST=G3, DIO1(IRQ)=G4, BUSY=G6（绝不可拉低 G8，否则会锁死内部 I2C 导致键盘与 IMU 崩溃！）
   if (M5.getBoard() == m5::board_t::board_M5CardputerADV) {
-    // 根据管脚映射，CAP-LoRa-1262模块的NSS引脚连接到Cardputer-Adv的G5
-    #define LORA_CS 5
+    #define LORA_CS   5
+    #define LORA_RST  3
+    #define LORA_IRQ  4
+    #define LORA_BUSY 6
+
     pinMode(LORA_CS, OUTPUT);
-    digitalWrite(LORA_CS, HIGH); // 设置为HIGH以永久禁用LoRa模块的SPI通信
-    Serial.println("Permanently disabled LoRa module SPI communication (Cardputer ADV)");
-    
-    // 同时禁用LoRa模块的其他相关引脚，进一步减少电源消耗
-    #define LORA_RST 8  // LoRa_RST连接到G8
-    #define LORA_IRQ 6  // LoRa_IRQ连接到G6
-    #define LORA_BUSY 10 // LoRa_BUSY连接到G10
-    
+    digitalWrite(LORA_CS, HIGH); // 拉高 NSS 禁用 LoRa SPI 通信
     pinMode(LORA_RST, OUTPUT);
-    digitalWrite(LORA_RST, LOW); // 设置为LOW以保持LoRa模块复位状态
+    digitalWrite(LORA_RST, LOW); // 拉低真正 RST 引脚 (G3) 保持 SX1262 复位低功耗状态
     pinMode(LORA_IRQ, INPUT);
     pinMode(LORA_BUSY, INPUT);
-    Serial.println("Disabled additional LoRa module pins to reduce power consumption (Cardputer ADV)");
+    Serial.println("Disabled CAP-LoRa-1262 pins (CS=5, RST=3, IRQ=4, BUSY=6) on Cardputer ADV");
   }
   
   // 优先初始化SD卡（使用独立的SPI对象）
@@ -1197,22 +1186,29 @@ void setup() {
       prefs.end();
     }
     
-    // 初始化屏幕
-  if (currentMode == MODE_GPS_INFO) {
-    canvas.fillScreen(TFT_BLACK);
-    drawHeader();
-    drawStatus();
-    drawSatelliteDataTab();
-    drawSkyPlot();
-    canvas.pushSprite(0, 0);  // 一次性刷新到屏幕
-  }
-  
   // 默认开启GPS
   Serial.println("Initializing GPS module...");
   initGPSSerial(true);
   gpsSerial = true;
   gpsSerialState = GPS_ON;
   Serial.println("GPS module initialized and started");
+
+  // 初始化屏幕（确保默认 MODE_HIKEPOD 开机立刻渲染首帧，避免 2D 按需渲染模式下黑屏）
+  if (currentMode == MODE_GPS_INFO) {
+    canvas.fillScreen(TFT_BLACK);
+    drawHeader();
+    drawStatus();
+    drawSatelliteDataTab();
+    drawSkyPlot();
+    pushCanvasToDisplay();  // 一次性刷新到屏幕
+  } else {
+    renderMap();
+    pushCanvasToDisplay();
+  }
+
+  // 功耗优化：全部外设与首帧初始化稳定后再降频至 160MHz（相比 240MHz 功耗下降 ~30%）
+  setCpuFrequencyMhz(160);
+  Serial.printf("CPU Frequency set to %d MHz\n", getCpuFrequencyMhz());
 }
 
 void loop() {
@@ -1246,18 +1242,27 @@ void loop() {
     if (M5Cardputer.Keyboard.isPressed()) {
       lastActivityTime = millis();
       setCpuFrequencyMhz(currentViewMode == MODE_3D ? 240 : 160);
-      setImuPowerState(currentMode == MODE_HIKEPOD && currentViewMode == MODE_3D);
       M5Cardputer.Display.wakeup();         // 唤醒液晶面板控制器 (ST7789 SLPOUT)
       M5Cardputer.Display.setBrightness(screenBrightness);
       isScreenOff = false;
       ignoreKeysUntilRelease = true;        // 防止唤醒按键穿透误触发地图功能
       Serial.printf("Screen turned on (wakeup + %dMHz)\n", getCpuFrequencyMhz());
-      // 唤醒后立即重绘刷新一帧，消除黑屏延迟
+      // 唤醒后恢复息屏前的画面：若有菜单或弹窗打开则直接重推原 canvas，不覆盖用户当前界面
       if (currentMode == MODE_HIKEPOD) {
-        renderMap();
-        canvas.pushSprite(0, 0);
+        bool hasOverlayUI = openMenu || settingsMenuOpen || fileSelectionMenuOpen ||
+                            gpsModuleMenuOpen || helpMenuVisible || httpServerMenuOpen ||
+                            inputDialogOpen || gpsNoFixAlertVisible || kmlFullAlertVisible ||
+                            notTrackingAlertVisible || gpsDetectedDialogOpen;
+        if (!hasOverlayUI) {
+          renderMap();
+        }
+        pushCanvasToDisplay();
       } else {
-        updateScreen(false);
+        if (configsMenu) {
+          pushCanvasToDisplay();
+        } else {
+          updateScreen(false);
+        }
       }
     }
   } else if (ignoreKeysUntilRelease) {
@@ -1385,11 +1390,10 @@ void loop() {
   if (SCREEN_TIMEOUT > 0 && !isScreenOff && millis() - lastActivityTime > SCREEN_TIMEOUT) {
     M5Cardputer.Display.setBrightness(0); // 关闭屏幕背光
     M5Cardputer.Display.sleep();          // 功耗优化：硬件液晶面板休眠 (ST7789 SLPIN)
-    setImuPowerState(false);              // 功耗优化：息屏挂起 BMI270 硬件
     setCpuFrequencyMhz(80);               // 功耗优化：息屏降频至 80MHz 极大降低底噪功耗
     isScreenOff = true;
     screenOffTime = millis(); // 记录屏幕关闭时间
-    Serial.println("Screen turned off (sleep + IMU suspend + 80MHz)");
+    Serial.println("Screen turned off (sleep + 80MHz)");
   }
   
   // 动态控制 GNSS NMEA 语句精简模式（仅 GPS Info 或调试抽屉打开时输出 GSV/GSA，常规徒步只留 GGA+RMC 省电）
@@ -1740,7 +1744,7 @@ void loop() {
             openMenu = false;
             lastFileMenuActionTime = millis();
             renderMap();
-            canvas.pushSprite(0, 0);
+            pushCanvasToDisplay();
             Serial.println("File selection menu closed by cancel");
             hasNavigationKey = true;
             // 重置菜单打开日志标志
@@ -1766,7 +1770,7 @@ void loop() {
               lastFileMenuActionTime = millis();
               // 重新渲染界面
               renderMap();
-              canvas.pushSprite(0, 0);
+              pushCanvasToDisplay();
               Serial.println("File selection menu closed after selecting file");
               // 重置菜单打开日志标志
               menuOpenLogOutput = false;
@@ -1821,9 +1825,12 @@ void loop() {
     }
 
     bool debugDrawerAnimating = (renderEngine.getDebugPosition() > -100 && renderEngine.getDebugPosition() < 0);
+    static bool firstFrameRendered = false;
     bool shouldRenderFrame = false;
     if (!isScreenOff) {
-      if (currentViewMode == MODE_3D) {
+      if (!firstFrameRendered) {
+        shouldRenderFrame = true;
+      } else if (currentViewMode == MODE_3D) {
         shouldRenderFrame = (needRender || currentTime - lastRenderTime > 33);
       } else {
         // 2D 模式按需渲染：仅在有事件/动画、或调试抽屉动画中(33ms)、或调试抽屉常驻刷新(1000ms)时绘制
@@ -1835,12 +1842,6 @@ void loop() {
           shouldRenderFrame = true;
         }
       }
-    }
-
-    // 功耗优化：2D 模式亮屏静止超过 2 秒且无动画/交互时，平滑降频至 80MHz
-    if (!isScreenOff && currentViewMode == MODE_2D && !needRender && !debugDrawerAnimating &&
-        (currentTime - lastActivityTime > 2000) && getCpuFrequencyMhz() > 80) {
-      setCpuFrequencyMhz(80);
     }
 
     if (shouldRenderFrame) {
@@ -1858,8 +1859,9 @@ void loop() {
           canvas.setFont(&fonts::Font0); // 必须立即恢复默认Font0，严防字体状态残留污染下一帧
           canvas.setTextDatum(TL_DATUM);
         }
-        canvas.pushSprite(0, 0);  // 推送至屏幕
+        pushCanvasToDisplay();  // 推送至屏幕
         lastRenderTime = currentTime;
+        firstFrameRendered = true;
       }
     }
   } else if (currentMode == MODE_GPS_INFO && !httpServerMenuOpen && !usbMscModeOpen) {
@@ -1912,7 +1914,7 @@ void loop() {
     if (currentMode == MODE_HIKEPOD) {
       // 渲染界面，传递内存池信息以绘制完整路径和已记录的轨迹
       renderMap();
-      canvas.pushSprite(0, 0);  // 推送至屏幕
+      pushCanvasToDisplay();  // 推送至屏幕
       renderEngine.reset3DView(); // 切换模式时重置 3D 视图到默认姿态与缩放
     } else {
       // 切换到 GPS Info 模式，强制完全刷新一次
@@ -1977,14 +1979,14 @@ void drawHttpServerWindow(bool should_I) {
     canvas.setTextColor(TFT_DARKGRAY, TFT_WHITE);
     canvas.println(I18n::t(T_WIFI_HINT_EXIT));
     
-    canvas.pushSprite(0, 0);
+    pushCanvasToDisplay();
   } else {
     stopHttpServer();
     httpServerMenuOpen = false;
     openMenu = false;
     // 渲染地图
     renderMap();
-    canvas.pushSprite(0, 0);
+    pushCanvasToDisplay();
   }
 }
 
@@ -2119,7 +2121,7 @@ void drawTextInputDialog(bool should_I) {
       }
     }
 
-    canvas.pushSprite(0, 0);
+    pushCanvasToDisplay();
   } else {
     inputDialogOpen = false;
     currentInputType = INPUT_NONE;
@@ -2132,7 +2134,7 @@ void drawTextInputDialog(bool should_I) {
       drawFileSelectionMenu();
     } else {
       renderMap();
-      canvas.pushSprite(0, 0);
+      pushCanvasToDisplay();
     }
   }
 }
@@ -2162,7 +2164,7 @@ void showGPSNoFixAlert() {
   canvas.setTextColor(TFT_WHITE , TFT_BLACK);
   canvas.println("ok");
   
-  canvas.pushSprite(0, 0);
+  pushCanvasToDisplay();
 }
 
 void showKMLFullAlert() {
@@ -2185,7 +2187,7 @@ void showKMLFullAlert() {
   canvas.setTextColor(TFT_WHITE , TFT_BLACK);
   canvas.println("ok");
   
-  canvas.pushSprite(0, 0);
+  pushCanvasToDisplay();
 }
 
 void showNotTrackingAlert() {
@@ -2208,7 +2210,7 @@ void showNotTrackingAlert() {
   canvas.setTextColor(TFT_WHITE, TFT_BLACK);
   canvas.println("ok");
   
-  canvas.pushSprite(0, 0);
+  pushCanvasToDisplay();
 }
 
 void drawHikePodHelpMenu(bool should_I) {
@@ -2279,13 +2281,13 @@ void drawHikePodHelpMenu(bool should_I) {
       canvas.print(rightCol[i].desc);
     }
     
-    canvas.pushSprite(0, 0);
+    pushCanvasToDisplay();
   } else {
     openMenu = false;
     helpMenuVisible = false;
     // 重新渲染界面
     renderMap();
-    canvas.pushSprite(0, 0);
+    pushCanvasToDisplay();
   }
 }
 
@@ -2496,13 +2498,13 @@ void drawSettingsMenu(bool should_I) {
       }
     }
     
-    canvas.pushSprite(0, 0);  // 推送至屏幕
+    pushCanvasToDisplay();  // 推送至屏幕
   } else {
     openMenu = false;
     settingsMenuOpen = false;
     // 渲染界面，传递内存池信息以绘制完整路径和已记录的轨迹
     renderMap();
-    canvas.pushSprite(0, 0);  // 推送至屏幕
+    pushCanvasToDisplay();  // 推送至屏幕
   }
 }
 
@@ -2606,7 +2608,7 @@ void drawGPSModuleSelectionMenu(bool should_I) {
       canvas.print(options[i].pins);
     }
 
-    canvas.pushSprite(0, 0);
+    pushCanvasToDisplay();
   } else {
     gpsModuleMenuOpen = false;
   }
@@ -2680,12 +2682,12 @@ void drawGPSModuleDetectedDialog(bool should_I) {
     canvas.setCursor(rightX + 4, 102);
     canvas.print(I18n::t(T_DIALOG_GPS_CANCEL));
 
-    canvas.pushSprite(0, 0);
+    pushCanvasToDisplay();
   } else {
     gpsDetectedDialogOpen = false;
     openMenu = false;
     renderMap();
-    canvas.pushSprite(0, 0);
+    pushCanvasToDisplay();
   }
 }
 
@@ -3078,7 +3080,7 @@ void updateScreen(bool force) {
     // Satellites plot.
     drawSkyPlot();
     // 一次性刷新到屏幕，避免闪烁
-    canvas.pushSprite(0, 0);
+    pushCanvasToDisplay();
   }
 }
 
@@ -3396,7 +3398,7 @@ void drawConfig(bool should_I) {
     canvas.setCursor(14, 112);
     canvas.print("[0-9]Val  [Del]Del  [Enter]OK  [Esc]Back");
 
-    canvas.pushSprite(0, 0);  // 推送至屏幕
+    pushCanvasToDisplay();  // 推送至屏幕
   }
   else {
     openMenu = false;
@@ -3408,7 +3410,7 @@ void drawConfig(bool should_I) {
     } else if (currentMode == MODE_HIKEPOD) {
       renderMap();
       M5Cardputer.Display.setBrightness(screenBrightness);
-      canvas.pushSprite(0, 0);
+      pushCanvasToDisplay();
     }
   }
 }
@@ -3437,7 +3439,7 @@ void drawInfo(bool should_I) {
       canvas.println(helpText[i]);
       y += 10;
     }
-    canvas.pushSprite(0, 0);  // 推送至屏幕
+    pushCanvasToDisplay();  // 推送至屏幕
   } else {
     openMenu = false;
     updateScreen(true); // Forced update.
@@ -3482,7 +3484,7 @@ void drawHelp(bool should_I) {
       }
       y += 10;
     }
-    canvas.pushSprite(0, 0);  // 推送至屏幕
+    pushCanvasToDisplay();  // 推送至屏幕
   } else {
     openMenu = false;
     updateScreen(true); // Forced update.
@@ -3873,7 +3875,7 @@ void handleControls(bool keyboardChanged, bool keyboardPressed, Keyboard_Class::
           notTrackingAlertVisible = false;
           // 重新渲染界面
           renderMap();
-          canvas.pushSprite(0, 0);
+          pushCanvasToDisplay();
           return;
         }
       }
@@ -3964,7 +3966,7 @@ void handleControls(bool keyboardChanged, bool keyboardPressed, Keyboard_Class::
                 showStatusToast(I18n::t(T_TOAST_GPS_OFF));
               }
               renderMap();
-              canvas.pushSprite(0, 0);
+              pushCanvasToDisplay();
             }
             lastSPress = currentTime;
           }
@@ -3983,7 +3985,6 @@ void handleControls(bool keyboardChanged, bool keyboardPressed, Keyboard_Class::
             currentViewMode = (currentViewMode == MODE_2D) ? MODE_3D : MODE_2D;
             renderEngine.setViewMode(currentViewMode);
             setCpuFrequencyMhz(currentViewMode == MODE_3D ? 240 : 160); // 3D模式240MHz满血性能，2D模式160MHz省电
-            setImuPowerState(currentViewMode == MODE_3D);               // 2D模式硬件挂起 BMI270，3D模式唤醒
             viewModeChanged = true;
             lastVPress = currentTime;
             Serial.printf("Switched to %s view mode (%d MHz)\n", currentViewMode == MODE_2D ? "2D" : "3D", getCpuFrequencyMhz());
@@ -3991,7 +3992,7 @@ void handleControls(bool keyboardChanged, bool keyboardPressed, Keyboard_Class::
             renderMap();
             // 确保亮度设置生效
             M5Cardputer.Display.setBrightness(screenBrightness);
-            canvas.pushSprite(0, 0);
+            pushCanvasToDisplay();
           }
         } else if (key == ']' && currentMode == MODE_HIKEPOD) {
           // 增加垂直放大系数
@@ -4006,7 +4007,7 @@ void handleControls(bool keyboardChanged, bool keyboardPressed, Keyboard_Class::
             Serial.println("Increased vertical exaggeration");
             // 重新渲染界面
             renderMap();
-            canvas.pushSprite(0, 0);
+            pushCanvasToDisplay();
           }
         } else if (key == '[' && currentMode == MODE_HIKEPOD) {
           // 减少垂直放大系数
@@ -4021,7 +4022,7 @@ void handleControls(bool keyboardChanged, bool keyboardPressed, Keyboard_Class::
             Serial.println("Decreased vertical exaggeration");
             // 重新渲染界面
             renderMap();
-            canvas.pushSprite(0, 0);
+            pushCanvasToDisplay();
           }
         } else if ((key == '=' || key == '+') && !keys.tab && currentMode == MODE_HIKEPOD) {
           // 视图缩放 - 放大 (+25%)，直接响应底层连发实现丝滑线性缩放
@@ -4036,7 +4037,7 @@ void handleControls(bool keyboardChanged, bool keyboardPressed, Keyboard_Class::
             Serial.println("2D Zoom in");
           }
           renderMap();
-          canvas.pushSprite(0, 0);
+          pushCanvasToDisplay();
         } else if ((key == '-' || key == '_') && currentMode == MODE_HIKEPOD) {
           // 视图缩放 - 缩小 (-20%)，直接响应底层连发实现丝滑线性缩放
           if (currentViewMode == MODE_3D) {
@@ -4050,7 +4051,7 @@ void handleControls(bool keyboardChanged, bool keyboardPressed, Keyboard_Class::
             Serial.println("2D Zoom out");
           }
           renderMap();
-          canvas.pushSprite(0, 0);
+          pushCanvasToDisplay();
         } else if ((key == 'r' || key == 'R') && currentMode == MODE_HIKEPOD) {
           // 'r' 键切换 3D 旋转中心（起点 / 网格中心）
           if (currentViewMode == MODE_3D) {
@@ -4062,7 +4063,7 @@ void handleControls(bool keyboardChanged, bool keyboardPressed, Keyboard_Class::
               renderEngine.toggleRotationCenter();
               lastRPress = currentTime;
               renderMap();
-              canvas.pushSprite(0, 0);
+              pushCanvasToDisplay();
             }
           }
         } else if ((key == ';' || key == '.' || key == ',' || key == '/') && currentMode == MODE_HIKEPOD) {
@@ -4095,7 +4096,7 @@ void handleControls(bool keyboardChanged, bool keyboardPressed, Keyboard_Class::
             hasUserPanned = true;
 
             renderMap();
-            canvas.pushSprite(0, 0);
+            pushCanvasToDisplay();
           }
         } else if (key == 'c' && currentMode == MODE_HIKEPOD) {
           // 处理“c”键打开设置菜单 (仅在 HikePod 模式下)
@@ -4297,10 +4298,10 @@ void handleControls(bool keyboardChanged, bool keyboardPressed, Keyboard_Class::
               canvas.setTextColor(TFT_RED, TFT_BLACK);
               canvas.setCursor(10, 50);
               canvas.println("No KML files found");
-              canvas.pushSprite(0, 0);
+              pushCanvasToDisplay();
               delay(1000);
               renderMap();
-              canvas.pushSprite(0, 0);
+              pushCanvasToDisplay();
             }
           } else if (settingsMenuSelection == 5) { // Show POIs
             showPOIsMode = (showPOIsMode + 1) % 3;
