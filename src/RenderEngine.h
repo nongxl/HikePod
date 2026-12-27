@@ -105,6 +105,9 @@ public:
   
   // 更新海拔图可见性
   void updateElevationChartVisibility();
+
+  // 检查海拔图是否需要触发重绘（等待3秒后自动弹出或正在执行显隐动画）
+  bool needsElevationChartRender() const;
   
   // 自动平移到路径图起点
   void autoPanToStartPoint();
@@ -239,6 +242,7 @@ private:
   
   // 定位点锁定状态
   bool isLocationLocked;
+  unsigned long lockAnimStartTime;
   
   // Tracking模式动态点计数器
   int trackingDotCounter;

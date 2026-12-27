@@ -116,6 +116,7 @@ RenderEngine::RenderEngine() :
   lastBatteryCheckTime(0),
   trackingState(false),
   isLocationLocked(true),
+  lockAnimStartTime(0),
   trackingDotCounter(0),
   lastDotUpdateTime(0) {
 }
@@ -914,27 +915,65 @@ void RenderEngine::metersToScreen(float dx, float dy, int& x, int& y) {
 
 void RenderEngine::drawRoute(const std::vector<Location>& routePoints) {
   if (routePoints.size() < 2) return;
-  
+
+  const float degToRad = (float)M_PI / 180.0f;
+  const float scaleY = (float)EARTH_RADIUS * degToRad * pixelsPerMeter;
+  const float scaleX = scaleY * cosf(viewCenterLat * degToRad);
+  const float baseScreenX = (screenWidth / 2) + panOffsetX;
+  const float baseScreenY = (screenHeight / 2) + panOffsetY;
+
+  int x1 = (int)(baseScreenX + (routePoints[0].longitude - viewCenterLng) * scaleX);
+  int y1 = (int)(baseScreenY - (routePoints[0].latitude - viewCenterLat) * scaleY);
+
   // 绘制轨迹
   for (size_t i = 1; i < routePoints.size(); i++) {
-    int x1, y1, x2, y2;
-    latLngToScreen(routePoints[i-1].latitude, routePoints[i-1].longitude, x1, y1);
-    latLngToScreen(routePoints[i].latitude, routePoints[i].longitude, x2, y2);
-    
-    canvas->drawLine(x1, y1, x2, y2, TFT_BLUE);
+    int x2 = (int)(baseScreenX + (routePoints[i].longitude - viewCenterLng) * scaleX);
+    int y2 = (int)(baseScreenY - (routePoints[i].latitude - viewCenterLat) * scaleY);
+
+    if (x1 != x2 || y1 != y2) {
+      bool outLeft = (x1 < 0 && x2 < 0);
+      bool outRight = (x1 >= screenWidth && x2 >= screenWidth);
+      bool outTop = (y1 < 0 && y2 < 0);
+      bool outBottom = (y1 >= screenHeight && y2 >= screenHeight);
+      if (!outLeft && !outRight && !outTop && !outBottom) {
+        canvas->drawLine(x1, y1, x2, y2, TFT_BLUE);
+      }
+    }
+
+    x1 = x2;
+    y1 = y2;
   }
 }
 
 void RenderEngine::drawRouteFromPool(const Location* pointPool, int pointCount) {
   if (pointCount < 2 || pointPool == nullptr) return;
-  
+
+  const float degToRad = (float)M_PI / 180.0f;
+  const float scaleY = (float)EARTH_RADIUS * degToRad * pixelsPerMeter;
+  const float scaleX = scaleY * cosf(viewCenterLat * degToRad);
+  const float baseScreenX = (screenWidth / 2) + panOffsetX;
+  const float baseScreenY = (screenHeight / 2) + panOffsetY;
+
+  int x1 = (int)(baseScreenX + (pointPool[0].longitude - viewCenterLng) * scaleX);
+  int y1 = (int)(baseScreenY - (pointPool[0].latitude - viewCenterLat) * scaleY);
+
   // 绘制轨迹
   for (int i = 1; i < pointCount; i++) {
-    int x1, y1, x2, y2;
-    latLngToScreen(pointPool[i-1].latitude, pointPool[i-1].longitude, x1, y1);
-    latLngToScreen(pointPool[i].latitude, pointPool[i].longitude, x2, y2);
-    
-    canvas->drawLine(x1, y1, x2, y2, TFT_BLUE);
+    int x2 = (int)(baseScreenX + (pointPool[i].longitude - viewCenterLng) * scaleX);
+    int y2 = (int)(baseScreenY - (pointPool[i].latitude - viewCenterLat) * scaleY);
+
+    if (x1 != x2 || y1 != y2) {
+      bool outLeft = (x1 < 0 && x2 < 0);
+      bool outRight = (x1 >= screenWidth && x2 >= screenWidth);
+      bool outTop = (y1 < 0 && y2 < 0);
+      bool outBottom = (y1 >= screenHeight && y2 >= screenHeight);
+      if (!outLeft && !outRight && !outTop && !outBottom) {
+        canvas->drawLine(x1, y1, x2, y2, TFT_BLUE);
+      }
+    }
+
+    x1 = x2;
+    y1 = y2;
   }
 }
 
@@ -999,19 +1038,35 @@ void RenderEngine::drawCurrentLocation(const Location& location, const std::vect
       canvas->fillCircle(x, y, 3, canvas->color565(30, 136, 229));
       canvas->fillCircle(x, y, 1, TFT_WHITE);
       
-      // 如果定位点被锁定，添加十字标志表示锁定
+      // 如果定位点被锁定，绘制四角括号准星（锁定瞬间带弹性收缩与扩散环动画，借鉴 viz1090）
       if (isLocationLocked) {
-        // 基于缩放级别调整十字准星大小
-        int crossSize = 8 + zoomLevel * 2;
-        if (crossSize > 20) crossSize = 20; // 限制最大大小
-        
-        // 绘制十字准星，带有黑色边框和白色中心，使其更醒目
-        // 绘制黑色边框
-        canvas->drawLine(x - crossSize, y, x + crossSize, y, TFT_BLACK);
-        canvas->drawLine(x, y - crossSize, x, y + crossSize, TFT_BLACK);
-        // 绘制白色中心
-        canvas->drawLine(x - crossSize + 1, y, x + crossSize - 1, y, TFT_WHITE);
-        canvas->drawLine(x, y - crossSize + 1, x, y + crossSize - 1, TFT_WHITE);
+        int baseSize = 10;
+        unsigned long elapsed = millis() - lockAnimStartTime;
+        if (lockAnimStartTime > 0 && elapsed < 350) {
+          float t = (float)elapsed / 350.0f;
+          baseSize = (int)(12.0f * (1.0f - (1.0f - t) * cosf(sqrtf((float)elapsed))));
+          if (baseSize < 7) baseSize = 7;
+
+          int ringR = 5 + (int)(t * 14.0f);
+          uint8_t rCol = (uint8_t)(30 + (255 - 30) * t);
+          uint8_t gCol = (uint8_t)(136 + (255 - 136) * t);
+          canvas->drawCircle(x, y, ringR, canvas->color565(rCol, gCol, 255));
+        }
+
+        int half = baseSize / 2;
+        uint16_t cornerColor = canvas->color565(30, 136, 229);
+        // 左上角
+        canvas->drawLine(x - baseSize, y - baseSize, x - half, y - baseSize, cornerColor);
+        canvas->drawLine(x - baseSize, y - baseSize, x - baseSize, y - half, cornerColor);
+        // 右上角
+        canvas->drawLine(x + baseSize, y - baseSize, x + half, y - baseSize, cornerColor);
+        canvas->drawLine(x + baseSize, y - baseSize, x + baseSize, y - half, cornerColor);
+        // 左下角
+        canvas->drawLine(x - baseSize, y + baseSize, x - half, y + baseSize, cornerColor);
+        canvas->drawLine(x - baseSize, y + baseSize, x - baseSize, y + half, cornerColor);
+        // 右下角
+        canvas->drawLine(x + baseSize, y + baseSize, x + half, y + baseSize, cornerColor);
+        canvas->drawLine(x + baseSize, y + baseSize, x + baseSize, y + half, cornerColor);
       }
 
       // 当航速大于 0.1km/h 时，在定位点旁边直接显示简约黑色航速文字（无底框、不显示度数）
@@ -1410,26 +1465,42 @@ void RenderEngine::drawTopTimeInfo() {
 }
 
 void RenderEngine::drawTrack(const std::vector<Location>& trackPoints) {
-  if (trackPoints.size() < 2) {
+  size_t count = trackPoints.size();
+  if (count < 2) {
     return; // 至少需要两个点才能绘制轨迹线
   }
-  
-  // 绘制轨迹线
-  int x1, y1, x2, y2;
-  for (size_t i = 0; i < trackPoints.size() - 1; i++) {
-    const Location& p1 = trackPoints[i];
-    const Location& p2 = trackPoints[i + 1];
-    
-    // 转换经纬度到屏幕坐标
-    latLngToScreen(p1.latitude, p1.longitude, x1, y1);
-    latLngToScreen(p2.latitude, p2.longitude, x2, y2);
-    
-    // 检查点是否在屏幕范围内
-    if ((x1 >= -10 && x1 < screenWidth + 10 && y1 >= -10 && y1 < screenHeight + 10) ||
-        (x2 >= -10 && x2 < screenWidth + 10 && y2 >= -10 && y2 < screenHeight + 10)) {
-      // 绘制线段
-      canvas->drawLine(x1, y1, x2, y2, TFT_RED);
+
+  const float degToRad = (float)M_PI / 180.0f;
+  const float scaleY = (float)EARTH_RADIUS * degToRad * pixelsPerMeter;
+  const float scaleX = scaleY * cosf(viewCenterLat * degToRad);
+  const float baseScreenX = (screenWidth / 2) + panOffsetX;
+  const float baseScreenY = (screenHeight / 2) + panOffsetY;
+
+  int x1 = (int)(baseScreenX + (trackPoints[0].longitude - viewCenterLng) * scaleX);
+  int y1 = (int)(baseScreenY - (trackPoints[0].latitude - viewCenterLat) * scaleY);
+  const float invSegments = 1.0f / (float)(count - 1);
+
+  // 绘制实时轨迹线：较早路段偏浅橙，最新路段为鲜红，便于区分行进方向
+  for (size_t i = 1; i < count; i++) {
+    int x2 = (int)(baseScreenX + (trackPoints[i].longitude - viewCenterLng) * scaleX);
+    int y2 = (int)(baseScreenY - (trackPoints[i].latitude - viewCenterLat) * scaleY);
+
+    if (x1 != x2 || y1 != y2) {
+      bool outLeft = (x1 < -10 && x2 < -10);
+      bool outRight = (x1 >= screenWidth + 10 && x2 >= screenWidth + 10);
+      bool outTop = (y1 < -10 && y2 < -10);
+      bool outBottom = (y1 >= screenHeight + 10 && y2 >= screenHeight + 10);
+      if (!outLeft && !outRight && !outTop && !outBottom) {
+        float t = (float)(i - 1) * invSegments; // 0.0 (最旧) -> 1.0 (最新)
+        uint8_t green = (uint8_t)(190.0f * (1.0f - t));
+        uint8_t blue = (uint8_t)(140.0f * (1.0f - t));
+        uint16_t color = canvas->color565(255, green, blue);
+        canvas->drawLine(x1, y1, x2, y2, color);
+      }
     }
+
+    x1 = x2;
+    y1 = y2;
   }
 }
 
@@ -1438,6 +1509,9 @@ void RenderEngine::setTrackingState(bool isTracking) {
 }
 
 void RenderEngine::setLocationLocked(bool locked) {
+  if (locked && !isLocationLocked) {
+    lockAnimStartTime = millis();
+  }
   isLocationLocked = locked;
 }
 
@@ -2594,20 +2668,52 @@ bool RenderEngine::findClosestSegment(const Location* pointPool, int pointCount,
 
 void RenderEngine::drawPOIs(const POI* poiPool, int poiCount, bool showNames) {
   if (!poiPool || poiCount <= 0 || !canvas) return;
+
+  struct LabelRect {
+    int x1, y1, x2, y2;
+  };
+  const int MAX_LABELS = 24;
+  LabelRect placed[MAX_LABELS];
+  int placedCount = 0;
+
+  if (showNames) {
+    canvas->setFont(&fonts::efontCN_12);
+    canvas->setTextColor(TFT_BLACK);
+  }
   
   for (int i = 0; i < poiCount; i++) {
     int px, py;
     latLngToScreen(poiPool[i].loc.latitude, poiPool[i].loc.longitude, px, py);
-    {
-        // 画绿色小旗帜
-        canvas->fillTriangle(px, py, px - 4, py - 8, px + 4, py - 8, TFT_GREEN);
-        canvas->drawLine(px, py, px, py - 8, TFT_BLACK);
-        
-        if (showNames && poiPool[i].name != "") {
-             canvas->setFont(&fonts::efontCN_12);
-             canvas->setTextColor(TFT_BLACK);
-             canvas->drawCenterString(poiPool[i].name, px, py - 18);
+    if (px < -10 || px >= screenWidth + 10 || py < -10 || py >= screenHeight + 20) {
+      continue;
+    }
+
+    // 画绿色小旗帜
+    canvas->fillTriangle(px, py, px - 4, py - 8, px + 4, py - 8, TFT_GREEN);
+    canvas->drawLine(px, py, px, py - 8, TFT_BLACK);
+    
+    if (showNames && poiPool[i].name != "") {
+      int tw = canvas->textWidth(poiPool[i].name);
+      int lx = px - tw / 2 - 1;
+      int ly = py - 20;
+      int rx = px + tw / 2 + 1;
+      int ry = py - 7;
+
+      bool overlaps = false;
+      for (int j = 0; j < placedCount; j++) {
+        if (lx < placed[j].x2 && rx > placed[j].x1 &&
+            ly < placed[j].y2 && ry > placed[j].y1) {
+          overlaps = true;
+          break;
         }
+      }
+
+      if (!overlaps) {
+        canvas->drawCenterString(poiPool[i].name, px, py - 18);
+        if (placedCount < MAX_LABELS) {
+          placed[placedCount++] = {lx, ly, rx, ry};
+        }
+      }
     }
   }
 }
@@ -2765,6 +2871,21 @@ void RenderEngine::updateElevationChartVisibility() {
   if (currentTime - lastUserActionTime > 3000) {
     elevationChartVisible = true;
   }
+}
+
+bool RenderEngine::needsElevationChartRender() const {
+  if (debugVisible || debugPosition > -100) {
+    return false;
+  }
+  const int CHART_HEIGHT = 35;
+  int targetY = elevationChartVisible ? 0 : (CHART_HEIGHT + 10);
+  if (elevationChartY != targetY) {
+    return true;
+  }
+  if (!elevationChartVisible && (millis() - lastUserActionTime > 3000)) {
+    return true;
+  }
+  return false;
 }
 
 void RenderEngine::autoPanToStartPoint() {

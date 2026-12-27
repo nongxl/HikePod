@@ -831,17 +831,8 @@ bool initSDCard() {
     }
   }
   
-  // 备用 SPI 初始化
-  Serial.println("Attempting fallback to default SPI...");
-  SPI.begin(SD_SCK, SD_MISO, SD_MOSI);
-  if (SD.begin(SD_CS, SPI, 20000000) || SD.begin(SD_CS, SPI, 10000000) || SD.begin(SD_CS)) {
-    if (SD.cardType() != CARD_NONE) {
-      sdInitialized = true;
-      Serial.println("SD card initialized successfully with default SPI fallback");
-      return true;
-    }
-  }
-  
+  // 移除会污染全局 SPI 总线（可能导致 LCD 黑屏）的默认 SPI fallback
+  // 独立 sdSPI 已按 20MHz / 10MHz / 4MHz 阶梯尝试完毕
   sdInitialized = false;
   Serial.println("SD card initialization failed");
   return false;
@@ -1837,6 +1828,8 @@ void loop() {
         if (needRender) {
           shouldRenderFrame = true;
         } else if (debugDrawerAnimating && currentTime - lastRenderTime > 33) {
+          shouldRenderFrame = true;
+        } else if (renderEngine.needsElevationChartRender() && currentTime - lastRenderTime > 33) {
           shouldRenderFrame = true;
         } else if (renderEngine.getDebugVisible() && currentTime - lastRenderTime > 1000) {
           shouldRenderFrame = true;

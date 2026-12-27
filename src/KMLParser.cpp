@@ -2,6 +2,7 @@
 #include <SD.h>
 #include <Arduino.h>
 #include <algorithm>
+#include <cmath>
 
 KMLParser::KMLParser() {
   // 阶梯式自适应分配内存池（从 3500 递减到 1500，约 84KB ~ 36KB）
@@ -110,6 +111,93 @@ void KMLParser::processPointsInChunks(PointProcessor processor, void* userData, 
 
 const Location* KMLParser::getPointPool() {
   return pointPool;
+}
+
+void KMLParser::simplifyDouglasPeucker(float toleranceMeters) {
+  int n = currentPointCount;
+  if (n <= 2 || pointPool == nullptr || toleranceMeters <= 0.0f) {
+    return;
+  }
+
+  // 仅占用 n 字节标记位图（3500点约3.5KB），使用迭代栈避免递归爆栈
+  std::vector<uint8_t> keep(n, 0);
+  std::vector<std::pair<int, int>> stack;
+  keep[0] = 1;
+  keep[n - 1] = 1;
+  stack.push_back({0, n - 1});
+
+  const float degToRad = (float)M_PI / 180.0f;
+  const float earthRadius = 6378137.0f;
+  const float refLat = (float)pointPool[0].latitude;
+  const float mPerDegLat = earthRadius * degToRad;
+  const float mPerDegLng = mPerDegLat * cosf(refLat * degToRad);
+  const float tolSq = toleranceMeters * toleranceMeters;
+
+  while (!stack.empty()) {
+    auto seg = stack.back();
+    stack.pop_back();
+    int start = seg.first;
+    int end = seg.second;
+    if (end - start <= 1) continue;
+
+    float ax = (float)(pointPool[start].longitude - pointPool[0].longitude) * mPerDegLng;
+    float ay = (float)(pointPool[start].latitude - pointPool[0].latitude) * mPerDegLat;
+    float bx = (float)(pointPool[end].longitude - pointPool[0].longitude) * mPerDegLng;
+    float by = (float)(pointPool[end].latitude - pointPool[0].latitude) * mPerDegLat;
+
+    float dx = bx - ax;
+    float dy = by - ay;
+    float lenSq = dx * dx + dy * dy;
+
+    float maxDistSq = -1.0f;
+    int maxIdx = start;
+
+    for (int i = start + 1; i < end; i++) {
+      float px = (float)(pointPool[i].longitude - pointPool[0].longitude) * mPerDegLng;
+      float py = (float)(pointPool[i].latitude - pointPool[0].latitude) * mPerDegLat;
+
+      float distSq;
+      if (lenSq < 1e-6f) {
+        float ex = px - ax;
+        float ey = py - ay;
+        distSq = ex * ex + ey * ey;
+      } else {
+        float t = ((px - ax) * dx + (py - ay) * dy) / lenSq;
+        if (t < 0.0f) t = 0.0f;
+        else if (t > 1.0f) t = 1.0f;
+        float projX = ax + t * dx;
+        float projY = ay + t * dy;
+        float ex = px - projX;
+        float ey = py - projY;
+        distSq = ex * ex + ey * ey;
+      }
+
+      if (distSq > maxDistSq) {
+        maxDistSq = distSq;
+        maxIdx = i;
+      }
+    }
+
+    if (maxDistSq > tolSq && maxIdx > start && maxIdx < end) {
+      keep[maxIdx] = 1;
+      stack.push_back({start, maxIdx});
+      stack.push_back({maxIdx, end});
+    }
+  }
+
+  // 原地压紧内存池，仅保留关键拐点
+  int writeIdx = 0;
+  for (int i = 0; i < n; i++) {
+    if (keep[i]) {
+      if (writeIdx != i) {
+        pointPool[writeIdx] = pointPool[i];
+      }
+      writeIdx++;
+    }
+  }
+
+  Serial.printf("=== KML Parser: DP simplified %d -> %d points (tol=%.1fm)\n", n, writeIdx, toleranceMeters);
+  currentPointCount = writeIdx;
 }
 
 bool KMLParser::parseFileDirect(const char* filePath, KMLProgressCallback progressCallback, void* userData) {
@@ -362,6 +450,10 @@ bool KMLParser::parseFileDirect(const char* filePath, KMLProgressCallback progre
   }
   
   file.close();
+  // 仅当点数较多（>1000点）时才执行迭代式道格拉斯-普克抽稀，小路线100%保留原始细节
+  if (currentPointCount > 1000) {
+    simplifyDouglasPeucker(1.0f);
+  }
   Serial.println("=== KML Parser: Streaming finished. Points: " + String(currentPointCount));
   Serial.printf("=== KML Parser: Final heap free: %u bytes\n", esp_get_free_heap_size());
   return currentPointCount > 0;

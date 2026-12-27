@@ -75,6 +75,9 @@ private:
   
   // 添加点到内存池
   bool addPointToPool(double lat, double lng, double alt);
+
+  // 迭代式道格拉斯-普克（DP）几何抽稀，保留关键拐点并剔除直线冗余点
+  void simplifyDouglasPeucker(float toleranceMeters = 1.0f);
   
   // 流式处理回调函数类型
   typedef void (*PointProcessor)(const Location& point, void* userData);
